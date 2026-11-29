@@ -44,6 +44,45 @@ if (bytes.length > LIMIT_BYTES) {
   throw new Error(`entry.png: ${bytes.length} bytes is over the 1 MiB limit`);
 }
 
+// Walk every chunk to the end of the file, verifying each one's CRC-32
+// (over the chunk type and data) and requiring a closing IEND with no
+// trailing bytes. The gate reads the image as a whole file; a truncated
+// or corrupt chunk stream should fail here, not there.
+const CRC_TABLE = (() => {
+  const table = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c;
+  }
+  return table;
+})();
+function crc32(buf: Buffer, start: number, end: number): number {
+  let c = 0xffffffff;
+  for (let i = start; i < end; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+let offset = 8;
+let sawIend = false;
+while (offset < bytes.length) {
+  if (offset + 12 > bytes.length) throw new Error("entry.png: truncated chunk");
+  const length = bytes.readUInt32BE(offset);
+  const type = bytes.toString("ascii", offset + 4, offset + 8);
+  const dataEnd = offset + 8 + length;
+  if (dataEnd + 4 > bytes.length) throw new Error(`entry.png: truncated ${type} chunk`);
+  if (crc32(bytes, offset + 4, dataEnd) !== bytes.readUInt32BE(dataEnd)) {
+    throw new Error(`entry.png: CRC mismatch in ${type} chunk`);
+  }
+  offset = dataEnd + 4;
+  if (type === "IEND") {
+    sawIend = true;
+    break;
+  }
+}
+if (!sawIend || offset !== bytes.length) {
+  throw new Error("entry.png: no closing IEND chunk");
+}
+
 const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
 mkdirSync(outDir, { recursive: true });
 writeFileSync(join(outDir, "entry.png"), bytes);
